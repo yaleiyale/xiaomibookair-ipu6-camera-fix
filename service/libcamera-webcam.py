@@ -92,6 +92,79 @@ def control_args():
     )
 
 
+# ---------------------------------------------------------------------------
+# 启动期 AE 预热
+#
+# 实测（tools/lum-ctrl-probe.py）：每次 release 之后再 acquire，softisp 的 Agc
+# 都从零开始收敛。曝光钉在满快门 4382 行（=50 ms，见 README 第 2 步的帧长设计），
+# 只剩模拟增益一个执行器，于是增益在 0..240 之间来回过冲（70→240→15→240→81），
+# 输出亮度约 4 秒内泵动 3~4 次、单帧最大跳变 ±90/255；消费者一直连着（不触发
+# release）时增益 88~90、亮度 139.4~139.9，完全不跳。
+#
+# 对策：释放前把传感器当前收敛好的增益码记下来，重新接管时先用手动增益起帧，
+# 预热窗口结束后再交还给 AE。libcamera 的规定是"从手动切回自动时以应用给出的
+# 值作为起点"（见 libcamerasrc 的 exposure-time-mode 说明），所以 AE 接手时已经
+# 在正确位置上，不需要从头抢。
+GAIN_CODE_PER_UNIT = 60.0        # 换算见 libcamera/0001-...-hi847-camera-sensor-helper.patch
+V4L2_CID_ANALOGUE_GAIN = 0x009E0903
+VIDIOC_G_CTRL = 0xC008561B
+STATE_FILE = "/var/lib/hi847-webcam/gain"
+TRACK_STEP = 4                   # 中位数变化超过这个码数才更新记忆
+TRACK_INTERVAL = 5.0             # 落盘节流（秒）
+
+
+def save_gain_code(code):
+    """把收敛好的增益码存盘，让开机后的第一次接管也能预热。"""
+    try:
+        os.makedirs(os.path.dirname(STATE_FILE), exist_ok=True)
+        tmp = STATE_FILE + ".tmp"
+        with open(tmp, "w") as f:
+            f.write("%d\n" % code)
+        os.replace(tmp, STATE_FILE)
+    except OSError as e:
+        log("增益码存盘失败：%s" % e)
+
+
+def load_gain_code():
+    """读回上次存的增益码，没有或非法返回 None。"""
+    try:
+        with open(STATE_FILE) as f:
+            code = int(f.read().strip())
+    except (OSError, ValueError):
+        return None
+    return code if 0 <= code <= 240 else None
+
+
+def sensor_gain_code():
+    """读回 hi847 子设备当前的模拟增益码（0..240），读不到返回 None。"""
+    import fcntl
+    import glob
+    import struct
+
+    for sysdir in sorted(glob.glob("/sys/class/video4linux/v4l-subdev*")):
+        try:
+            name = open(os.path.join(sysdir, "name")).read()
+        except OSError:
+            continue
+        if not name.startswith("hi847"):
+            continue
+        node = "/dev/v4l-subdev" + os.path.basename(sysdir)[len("v4l-subdev"):]
+        try:
+            fd = os.open(node, os.O_RDWR)
+        except OSError:
+            return None
+        try:
+            buf = bytearray(8)
+            struct.pack_into("<I", buf, 0, V4L2_CID_ANALOGUE_GAIN)
+            fcntl.ioctl(fd, VIDIOC_G_CTRL, buf, True)
+            return struct.unpack_from("<i", buf, 4)[0]
+        except OSError:
+            return None
+        finally:
+            os.close(fd)
+    return None
+
+
 def consumer_present(path):
     """有没有别的进程打开了这个视频节点。"""
     try:
@@ -125,14 +198,20 @@ def log(msg):
 class Feeder:
     """一条常驻管线，靠切 libcamerasrc 的状态来开关传感器。"""
 
-    def __init__(self, dev, width, height):
+    def __init__(self, dev, width, height, warm_seconds=2.0):
         self.dev = dev
+        self.warm_seconds = warm_seconds
         args = control_args()
         args.update(dev=dev, w=width, h=height)
         self.desc = PIPELINE.format(**args)
         self.pipe = None
         self.cam = None
         self.acquired = False
+        self.last_code = load_gain_code()   # 开机第一次接管也能预热
+        self.warm_until = 0.0         # 手动增益的到期时刻，0 表示不在预热中
+        self._hist = []               # AE 自动期间的增益码采样，取中位数抗振铃
+        self._saved = self.last_code
+        self._next_save = 0.0
 
     def build(self):
         self.destroy()
@@ -151,14 +230,25 @@ class Feeder:
     def release(self):
         if not self.acquired:
             return
+        # 趁传感器还上电，把 AE 收敛好的增益码记下来并落盘，供下次接管起帧用
+        code = sensor_gain_code()
+        if code is not None:
+            self.last_code = code
+            save_gain_code(code)
         self.cam.set_state(Gst.State.READY)
         self.cam.get_state(10 * Gst.SECOND)
         self.acquired = False
-        log("已释放相机（传感器断电，LED 灭），loopback 保持可见")
+        self.warm_until = 0.0
+        log("已释放相机（传感器断电，LED 灭），loopback 保持可见，记住增益码 %s"
+            % self.last_code)
 
     def acquire(self):
         if self.acquired:
             return
+        # 预热：先用上一次的增益手动起帧，避免 Agc 从零开始过冲（见文件头注释）
+        if self.last_code is not None and self.warm_seconds > 0:
+            self.cam.set_property("analogue-gain", 1.0 + self.last_code / GAIN_CODE_PER_UNIT)
+            self.cam.set_property("analogue-gain-mode", 1)      # 1 = manual
         self.cam.set_state(Gst.State.PLAYING)
         self.cam.get_state(20 * Gst.SECOND)
         # 实测：READY->PLAYING 重新接管后，GObject 属性值还在（gamma 仍是 3.4），
@@ -167,8 +257,44 @@ class Feeder:
         for name, want in CONTROLS.items():
             if name != "scaler-crop":
                 self.cam.set_property(name, want)
+        if self.last_code is not None and self.warm_seconds > 0:
+            self.warm_until = time.monotonic() + self.warm_seconds
         self.acquired = True
-        log("重新接管相机，开始出流")
+        log("重新接管相机，开始出流（增益起点 %s）"
+            % ("手动钉在码 %s" % self.last_code if self.warm_until else "交给 AE"))
+
+    def end_warm(self):
+        """预热窗口结束，把增益交还给 AE。"""
+        if not self.warm_until or not self.acquired:
+            return
+        if time.monotonic() < self.warm_until:
+            return
+        self.warm_until = 0.0
+        self.cam.set_property("analogue-gain-mode", 0)          # 0 = auto
+        log("预热结束，增益交还 AE（当前码 %s）" % sensor_gain_code())
+
+    def track_gain(self):
+        """AE 自动期间持续跟踪收敛好的增益码：取最近 8 次采样的中位数，
+        变化够大才更新记忆并落盘（节流 5 秒），免得把冷启动振铃的瞬时值存进去。"""
+        if self.warm_until:
+            return
+        code = sensor_gain_code()
+        if code is None:
+            return
+        self._hist.append(code)
+        if len(self._hist) > 8:
+            self._hist.pop(0)
+        if len(self._hist) < 4:
+            return
+        med = sorted(self._hist)[len(self._hist) // 2]
+        if self.last_code is None or abs(med - self.last_code) >= TRACK_STEP:
+            self.last_code = med
+        now = time.monotonic()
+        if (self._saved != self.last_code and self.last_code is not None
+                and now >= self._next_save):
+            self._saved = self.last_code
+            self._next_save = now + TRACK_INTERVAL
+            save_gain_code(self.last_code)
 
     def pump(self):
         """处理总线消息；出错时返回 False 让上层重建管线。"""
@@ -188,6 +314,8 @@ class Feeder:
             self.pipe.set_state(Gst.State.NULL)
         self.pipe = self.cam = None
         self.acquired = False
+        self.warm_until = 0.0
+        self._hist = []
 
 
 def main():
@@ -196,6 +324,8 @@ def main():
     ap.add_argument("--size", default="1280x720")
     ap.add_argument("--idle-after", type=float, default=3.0,
                     help="没有消费者多久后释放相机（秒）")
+    ap.add_argument("--warm-seconds", type=float, default=2.0,
+                    help="重新接管后用上次增益手动起帧的时长（秒，0 表示关闭预热）")
     ap.add_argument("--poll", type=float, default=0.5)
     args = ap.parse_args()
 
@@ -205,7 +335,7 @@ def main():
     w, h = (int(v) for v in args.size.lower().split("x"))
 
     Gst.init(None)
-    feeder = Feeder(args.loopback, w, h)
+    feeder = Feeder(args.loopback, w, h, args.warm_seconds)
     while True:
         try:
             feeder.build()
@@ -223,6 +353,8 @@ def main():
             if used:
                 idle_since = None
                 feeder.acquire()
+                feeder.end_warm()
+                feeder.track_gain()
             else:
                 if idle_since is None:
                     idle_since = time.monotonic()
