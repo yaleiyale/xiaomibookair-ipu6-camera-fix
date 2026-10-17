@@ -216,7 +216,7 @@ wpctl status | sed -n '/^Video/,/^Streams/p'                # 只应有一个 Hi
 | 帧长 | `kernel/hi847.c` 的 `HI847_FLL_20FPS` | 0x1122（50 ms） | 决定快门上限与帧率，是暗光噪点的主控旋钮 |
 | 预热窗口 | `service/libcamera-webcam.py` 的 `--warm-seconds` | 2.0 s | 重新接管时用上次收敛的增益起帧，消掉 AE 冷启动的泵动（0 = 关闭） |
 | 释放时刷黑 | 同上 `--blank/--no-blank` | 开 | 把 loopback 缓冲池涂黑，新消费者不会先看到上一轮的旧画面 |
-| 消费者轮询 | 同上 `--poll` | 0.2 s | 接管延迟的下限；root 下全盘 `/proc/*/fd` 扫描实测约 10 ms |
+| 消费者检测 | 同上 `--rescan` / `--poll` | 2.0 s / 0.2 s | 正常靠 inotify 事件唤醒，`--rescan` 只是兜底重扫；`--poll` 是 inotify 不可用时的退路 |
 
 **启动期明暗跳变**（实测，复现命令 `python3 tools/lum-ctrl-probe.py /dev/video0 /dev/v4l-subdev4 150`，它同时记逐帧亮度和传感器的 exposure/gain/vblank）：
 消费者断开 3 秒后服务会释放传感器，下次接管的瞬间 softisp 的 Agc 从零开始收敛——曝光钉在满快门 4382 行，只剩模拟增益一个执行器，于是增益在 0..240 之间来回过冲
@@ -263,7 +263,9 @@ sudo reboot
 **接管后先冒出一帧旧画面，再黑约 0.7 秒才出图**（复现：先断开所有消费者等 `release()`，再 `python3 tools/lum-ctrl-probe.py /dev/video0 /dev/v4l-subdev4 12 接管`，看第 0 帧的 `t=0.00`、hash 与亮度）。两件事要分开看：
 
 - **旧画面**：`release()` 只把 `libcamerasrc` 打到 READY，`v4l2sink` 仍占着写端——这是第 5.2 步选 `exclusive_caps=0` 的必然代价（写端在，PipeWire 的节点和格式才不会被摘掉）。内核 loopback 环形缓冲里留着上一轮最后一帧，新读端第一个 `dqbuf` 就是它，**年龄等于距上次用相机的时间**（实测那帧亮度 154/255，正是上次会话收敛后的画面）。现在 `release()` 以**服务自己的进程**把缓冲池涂黑（YUYV 黑 = Y16/U128/V128，实测涂到 3 个缓冲），之后新消费者首帧亮度恒为 16.0。必须在本进程做：换成外部 helper 会被 `consumer_present()` 当成消费者、把相机重新点亮。
-- **约 0.7 秒空洞**：时间线是 `打开读端 → 0.00s 拿到黑帧 → 0.70~0.78s 第一帧真画面`。全盘 `/proc/*/fd` 扫描只要 ~10 ms，所以空洞不在检测上，而是"轮询间隔 + libcamera 起流"；隐私 LED 亮起（= 传感器上电、`acquire()` 走完）到首帧只差 0.13 s。`--poll` 从 0.5 s 降到 0.2 s 实测把空洞从 0.99~1.13 s 压到 0.70~0.78 s，剩下约 0.6 s 是 libcamera/传感器上电，Python 侧削不掉。
+- **约 0.6 秒空洞**：时间线是 `打开读端 → 0.00s 拿到黑帧 → 0.63s 第一帧真画面`。这 0.63 s 里 libcamera/传感器上电占大头（隐私 LED 亮起 = `acquire()` 走完，到首帧只差 0.13 s），再往下压空间有限。
+  检测消费者**不能定时轮询**：root 下全盘 `/proc/*/[pid]/fd` 扫描一次约 10 ms，0.5 s 轮询实测常驻 **6.9% 单核**（0.2 s 更糟），拿整机空闲换一个功能的响应速度不值得。现在改成 inotify 监视 `/dev`、按节点名过滤 `OPEN/CLOSE_*`，睡着等事件、**醒来就重算一次消费者**，`--rescan`（默认 2 s）只是兜底重扫：实测空闲 **0.93% 单核**，接管延迟也从 0.70~0.78 s 降到 0.63 s。`/dev` 是 devtmpfs，实测收得到 `video0` 的 `IN_OPEN`/`IN_CLOSE_*`；同目录还有 `iio:device*`、`null` 之类的噪声打开，按名字过滤掉不提前唤醒。
+  **踩过的坑**：把"被事件唤醒"和"睡到兜底时刻"当成同一件事——醒来必须照样重算消费者，否则早醒等于白醒，实测接管延迟反而涨到 2.97 s、LED 熄灭拖到 9.2 s。
 
 试过但不可行的"空闲期间持续输出黑场"：① 另起 `videotestsrc ! v4l2sink` 当第二个写端 → `Internal data stream error`（设备已有写端）；② 主管线里加 `input-selector` 切黑场/相机分支 → 未激活分支的 pad 不协商，`set_state(PLAYING)` 卡在 async 出不来（`active-pad` 属性本身可用，问题在 preroll）。所以退成"释放时一次性涂黑缓冲池"。
 

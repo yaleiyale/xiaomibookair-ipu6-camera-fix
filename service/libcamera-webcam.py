@@ -19,6 +19,7 @@ import argparse
 import fcntl
 import mmap
 import os
+import select
 import struct
 import subprocess
 import sys
@@ -225,6 +226,58 @@ def blank_loopback(path, width, height):
         os.close(fd)
 
 
+def open_node_watcher(path):
+    """用 inotify 监视本节点的 open/close，返回 (fd, 名字) 或 None。
+
+    消费者进出必须立刻知道，但每 0.2 秒全盘扫一次 /proc/*/*/fd 要常驻吃掉
+    ~7% 单核（实测），那是拿整机空闲换自己一个功能的响应速度，不能接受。
+    改成阻塞在 inotify 上：/dev 是 devtmpfs，实测能收到 video0 的 IN_OPEN/
+    IN_CLOSE_*；/dev 上还有 iio:device*、null 之类的噪声打开，按名字过滤掉，
+    只有本节点的事件才提前唤醒。
+    """
+    try:
+        import ctypes
+
+        libc = ctypes.CDLL("libc.so.6", use_errno=True)
+        ifd = libc.inotify_init1(os.O_NONBLOCK | os.O_CLOEXEC)
+        if ifd < 0:
+            raise OSError(ctypes.get_errno(), "inotify_init1")
+        mask = 0x00000008 | 0x00000010 | 0x00000020        # CLOSE_WRITE|CLOSE_NOWRITE|OPEN
+        wd = libc.inotify_add_watch(ifd, os.path.dirname(path).encode(), mask)
+        if wd < 0:
+            raise OSError(ctypes.get_errno(), "inotify_add_watch")
+        return (ifd, os.path.basename(path))
+    except OSError as e:
+        log("inotify 不可用（%s），退回定时轮询" % e)
+        return None
+
+
+def wait_for_node(watch, timeout):
+    """最多等 timeout 秒；只有指向本节点的 open/close 才提前返回。"""
+    ifd, name = watch
+    end = time.monotonic() + timeout
+    while True:
+        left = end - time.monotonic()
+        if left <= 0:
+            return
+        r, _, _ = select.select([ifd], [], [], min(left, 1.0))
+        if not r:
+            continue
+        try:
+            buf = os.read(ifd, 65536)
+        except BlockingIOError:
+            continue
+        except OSError:
+            return
+        i = 0
+        while i + 16 <= len(buf):
+            nlen = struct.unpack_from("<I", buf, i + 12)[0]
+            nm = buf[i + 16:i + 16 + nlen].split(b"\0")[0].decode("utf-8", "replace")
+            i += 16 + nlen
+            if nm == name:
+                return                      # 本节点有人开/关，立刻重算消费者
+
+
 def consumer_present(path):
     """有没有别的进程打开了这个视频节点。"""
     try:
@@ -393,13 +446,20 @@ def main():
     ap.add_argument("--blank", action=argparse.BooleanOptionalAction, default=True,
                     help="释放后把 loopback 缓冲涂黑，别把上一轮的旧画面交给新消费者")
     ap.add_argument("--poll", type=float, default=0.2,
-                    help="轮询消费者的间隔（秒；root 下全盘 /proc/*/fd 扫描实测约 10ms）")
+                    help="inotify 不可用时的轮询间隔（秒）")
+    ap.add_argument("--rescan", type=float, default=2.0,
+                    help="有 inotify 时兜底重扫消费者的间隔（秒），也是增益跟踪的采样间隔")
     args = ap.parse_args()
 
     if not os.path.exists(args.loopback):
         log("找不到 loopback 节点 %s" % args.loopback)
         return 2
     w, h = (int(v) for v in args.size.lower().split("x"))
+
+    watch = open_node_watcher(args.loopback)
+    nap = args.rescan if watch else args.poll
+    log("消费者检测：%s" % ("inotify 事件驱动，兜底每 %.0fs 重扫" % nap if watch
+                            else "轮询，每 %.1fs" % nap))
 
     Gst.init(None)
     feeder = Feeder(args.loopback, w, h, args.warm_seconds, args.blank)
@@ -416,18 +476,32 @@ def main():
         while True:
             if not feeder.pump():
                 break
-            used = consumer_present(args.loopback)
-            if used:
+            if consumer_present(args.loopback):
                 idle_since = None
                 feeder.acquire()
                 feeder.end_warm()
                 feeder.track_gain()
             else:
+                now = time.monotonic()
                 if idle_since is None:
-                    idle_since = time.monotonic()
-                elif time.monotonic() - idle_since > args.idle_after:
+                    idle_since = now
+                elif now - idle_since > args.idle_after:
                     feeder.release()
-            time.sleep(args.poll)
+            # 睡着等：本节点有人开/关立刻醒（醒来就重扫一次），否则最多睡到兜底时刻。
+            # 注意不能把"醒来"当成"到点"——早醒必须照样重算消费者，否则接管要等满 5 秒。
+            wait = nap
+            if feeder.warm_until:                 # 预热窗口到点要醒，否则手动增益会多钉几秒
+                due = feeder.warm_until - time.monotonic()
+                if 0 < due < wait:
+                    wait = due
+            if idle_since is not None:
+                due = idle_since + args.idle_after - time.monotonic()
+                if 0 < due < wait:
+                    wait = due
+            if watch:
+                wait_for_node(watch, max(0.05, wait))
+            else:
+                time.sleep(max(0.05, wait))
         feeder.destroy()
         time.sleep(1)
 
