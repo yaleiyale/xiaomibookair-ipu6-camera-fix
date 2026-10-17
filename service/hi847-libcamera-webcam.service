@@ -1,0 +1,14 @@
+[Unit]
+Description=Hi847 libcamera 虚拟摄像头（softisp 官方栈 -> /dev/videoX）
+Wants=systemd-udev-settle.service
+After=systemd-udev-settle.service
+
+[Service]
+Type=simple
+ExecStart=/bin/sh @PREFIX@/service/start-libcamera-webcam.sh
+Restart=always
+RestartSec=3
+Nice=-5
+
+[Install]
+WantedBy=multi-user.target

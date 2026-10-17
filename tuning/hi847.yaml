@@ -1,0 +1,49 @@
+# SPDX-License-Identifier: CC0-1.0
+# SK hynix Hi847 在 libcamera softisp 下的调优数据。
+#
+# 装机路径：/usr/local/share/libcamera/ipa/softisp/hi847.yaml
+# （install-libcamera-service.sh 会拷过去；IPA 按传感器名找同名文件，改完要重启服务）
+#
+# 三处实测标定：
+#
+# 1) Agc.relativeLuminanceTarget = 0.16（**线性域**，不是编码域！）
+#    0.16 就是 libcamera 代码里的默认值 kDefaultRelativeLuminanceTarget
+#    （src/ipa/libipa/agc_mean_luminance.cpp:49），对应行业惯例的 18% 中间灰，
+#    换算到编码域约 0.44（112/255）。
+#    踩过的坑：把它当编码域亮度提到 0.50，等于要求线性 0.50 = 编码 188/255，
+#    任何室内场景都够不到，AE 于是永远顶在"最大快门 + 最大模拟增益"，
+#    还额外要 14~30 倍数字增益（见下条）。后果是**光线好的时候也白扛 5 倍
+#    模拟增益**，噪点明显多于 Windows。实测同一场景 target 0.50 与 0.16 在暗光下
+#    输出几乎一样（都顶格），差别全在亮光明细的场景里。
+#    判断作用域的方法：亮场景编码均值 158/255（线性约 0.35）时 AE 仍要求
+#    digital-gain 29.7，说明它拿 0.35 去和 0.50 比 —— 比的是线性值。
+#
+# 2) Ccm 里的 2.6 倍增益
+#    master 的 Agc 会把超出传感器模拟增益上限（hi847 实测 5×）的部分算成
+#    digital gain（暗光下要 8~30 倍），但 softisp 的去马赛克实现根本不读
+#    digitalGain，simple pipeline 也不写 V4L2_CID_DIGITAL_GAIN
+#    （libipa/agc.cpp:241 就是那条 \todo DigitalGain, DigitalGainMode），
+#    这部分增益于是凭空消失，画面停在半暗。
+#    着色器顺序是 黑电平 → ccm → contrast → gamma（shaders/bayer_unpacked.frag:136-153），
+#    ccm 在 gamma 之前的线性域，所以拿它当数字增益是等价的。
+#    2.6 是折中：6.0 时同一暗场景亮度 33→59/255，但平坦区噪声 sigma 4.6→7.9。
+#
+# 3) 黑电平不要在这里写 blackLevel：从默认（传感器 59/10-bit → 8bit 14）提到 18，
+#    实测把 19.7% 的像素直接压成纯黑。另外只要 helper 或 yaml 给了值，
+#    blc.cpp:88 的自动黑电平跟踪就会被跳过，而那个跟踪只会往下找、不会抬高黑电平。
+%YAML 1.1
+---
+version: 1
+algorithms:
+  - BlackLevel:
+  - Awb:
+  - Ccm:
+      ccms:
+        - ct: 6500
+          ccm: [2.6, 0, 0,
+                0, 2.6, 0,
+                0, 0, 2.6]
+  - Adjust:
+  - Agc:
+      relativeLuminanceTarget: 0.16
+...

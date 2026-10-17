@@ -1,0 +1,61 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head><meta charset="utf-8"><title>Hi847 摄像头链路自检</title>
+<style>
+ body { font: 14px/1.6 system-ui, sans-serif; margin: 16px; background: #1e1e1e; color: #ddd; }
+ video { width: 480px; height: 270px; background: #000; border-radius: 6px; }
+ pre { white-space: pre-wrap; background: #111; padding: 10px; border-radius: 6px; }
+</style></head>
+<body>
+<h2>getUserMedia 自检</h2>
+<video id="v" autoplay playsinline muted></video>
+<pre id="out">等待授权…</pre>
+<script>
+const out = document.getElementById('out');
+const say = (t) => { out.textContent += '\n' + t; };
+(async () => {
+  let st;
+  try {
+    st = await navigator.mediaDevices.getSupportedConstraints();
+  } catch (e) { say('不支持 mediaDevices: ' + e); return; }
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({
+      video: { width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false });
+    const v = document.getElementById('v');
+    v.srcObject = stream;
+    const t = stream.getVideoTracks()[0];
+    const s = t.getSettings();
+    out.textContent = '设备: ' + (s.deviceId || '?') + '\n' +
+      '分辨率: ' + s.width + 'x' + s.height + '  理想帧率: ' + s.frameRate;
+    let n = 0, sum = 0, hist = [], t0 = performance.now();
+    const c = document.createElement('canvas');
+    c.width = 320; c.height = 180;
+    const g = c.getContext('2d', { willReadFrequently: true });
+    const tick = () => {
+      if (v.readyState >= 2) {
+        g.drawImage(v, 0, 0, c.width, c.height);
+        const d = g.getImageData(0, 0, c.width, c.height).data;
+        let acc = 0;
+        for (let i = 0; i < d.length; i += 4) {
+          const y = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
+          acc += y; hist.push(y);
+        }
+        sum += acc / (d.length / 4); n++;
+      }
+      requestAnimationFrame(tick);
+    };
+    requestAnimationFrame(tick);
+    setTimeout(() => {
+      const span = (performance.now() - t0) / 1000;
+      hist.sort((a, b) => a - b);
+      const q = (p) => Math.round(hist[Math.floor(hist.length * p)] || 0);
+      say('实际帧率: ' + (n / span).toFixed(1) + ' fps（' + n + ' 帧 / ' + span.toFixed(1) + 's）');
+      say('亮度均值: ' + (sum / Math.max(n, 1)).toFixed(1) +
+          '  黑点 p0.5=' + q(0.005) + '  p50=' + q(0.5) + '  p95=' + q(0.95));
+      say('结论: 浏览器已拿到 ' + s.width + 'x' + s.height + ' 实时画面');
+    }, 6000);
+  } catch (e) {
+    out.textContent = 'getUserMedia 失败: ' + e.name + ' — ' + e.message;
+  }
+})();
+</script></body></html>

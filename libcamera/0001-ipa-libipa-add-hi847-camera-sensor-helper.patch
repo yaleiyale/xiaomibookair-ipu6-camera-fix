@@ -1,0 +1,28 @@
+diff --git a/src/ipa/libipa/camera_sensor_helper.cpp b/src/ipa/libipa/camera_sensor_helper.cpp
+index 359040e..374784c 100644
+--- a/src/ipa/libipa/camera_sensor_helper.cpp
++++ b/src/ipa/libipa/camera_sensor_helper.cpp
+@@ -519,6 +519,23 @@ public:
+ };
+ REGISTER_CAMERA_SENSOR_HELPER("gc08a3", CameraSensorHelperGc08a3)
+ 
++class CameraSensorHelperHi847 : public CameraSensorHelper
++{
++public:
++	CameraSensorHelperHi847()
++	{
++		/*
++		 * SK hynix Hi-847: the analogue gain register is linear in the
++		 * range 0..240, measured on the device as gain = 1 + code / 60,
++		 * i.e. gain = (code + 60) / 60. Black level is 59 in 10-bit
++		 * units, expressed as a 16-bit value here.
++		 */
++		blackLevel_ = 59 << 6;
++		gain_ = AnalogueGainLinear{ 1, 60, 0, 60 };
++	}
++};
++REGISTER_CAMERA_SENSOR_HELPER("hi847", CameraSensorHelperHi847)
++
+ class CameraSensorHelperHm1246 : public CameraSensorHelper
+ {
+ public:
