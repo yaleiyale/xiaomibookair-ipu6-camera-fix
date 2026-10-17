@@ -215,6 +215,8 @@ wpctl status | sed -n '/^Video/,/^Streams/p'                # 只应有一个 Hi
 | `scaler-crop` | 同上 | `<0, 153, 1632, 918>` | 4:3 传感器出 16:9 必须居中裁切，否则画面被拉扁 |
 | 帧长 | `kernel/hi847.c` 的 `HI847_FLL_20FPS` | 0x1122（50 ms） | 决定快门上限与帧率，是暗光噪点的主控旋钮 |
 | 预热窗口 | `service/libcamera-webcam.py` 的 `--warm-seconds` | 2.0 s | 重新接管时用上次收敛的增益起帧，消掉 AE 冷启动的泵动（0 = 关闭） |
+| 释放时刷黑 | 同上 `--blank/--no-blank` | 开 | 把 loopback 缓冲池涂黑，新消费者不会先看到上一轮的旧画面 |
+| 消费者轮询 | 同上 `--poll` | 0.2 s | 接管延迟的下限；root 下全盘 `/proc/*/fd` 扫描实测约 10 ms |
 
 **启动期明暗跳变**（实测，复现命令 `python3 tools/lum-ctrl-probe.py /dev/video0 /dev/v4l-subdev4 150`，它同时记逐帧亮度和传感器的 exposure/gain/vblank）：
 消费者断开 3 秒后服务会释放传感器，下次接管的瞬间 softisp 的 Agc 从零开始收敛——曝光钉在满快门 4382 行，只剩模拟增益一个执行器，于是增益在 0..240 之间来回过冲
@@ -257,6 +259,13 @@ sudo reboot
 ```
 
 **必须重启**，本节后面"运行中重加载传感器模块"那套热加载只能换模块、救不了 initrd；而且不重启时 PipeWire 的摄像头节点还挂在失效的 device 实例上，`sh tools/pipewire-e2e.sh` 会一个像素都拿不到（实测：热加载后 e2e 失败，重启后同一条命令取到 1280x720 帧、LED 随取流亮起）。重启后 `sudo dmesg | grep "Table Upgrade"` 必须是 `override [DSDT-XMCC  -XMCC2115]`；`hi847` 那行前面几条 `failed to get HW configuration: -517` 是设计好的 `-EPROBE_DEFER` 在等 ipu-bridge，不是错误。
+
+**接管后先冒出一帧旧画面，再黑约 0.7 秒才出图**（复现：先断开所有消费者等 `release()`，再 `python3 tools/lum-ctrl-probe.py /dev/video0 /dev/v4l-subdev4 12 接管`，看第 0 帧的 `t=0.00`、hash 与亮度）。两件事要分开看：
+
+- **旧画面**：`release()` 只把 `libcamerasrc` 打到 READY，`v4l2sink` 仍占着写端——这是第 5.2 步选 `exclusive_caps=0` 的必然代价（写端在，PipeWire 的节点和格式才不会被摘掉）。内核 loopback 环形缓冲里留着上一轮最后一帧，新读端第一个 `dqbuf` 就是它，**年龄等于距上次用相机的时间**（实测那帧亮度 154/255，正是上次会话收敛后的画面）。现在 `release()` 以**服务自己的进程**把缓冲池涂黑（YUYV 黑 = Y16/U128/V128，实测涂到 3 个缓冲），之后新消费者首帧亮度恒为 16.0。必须在本进程做：换成外部 helper 会被 `consumer_present()` 当成消费者、把相机重新点亮。
+- **约 0.7 秒空洞**：时间线是 `打开读端 → 0.00s 拿到黑帧 → 0.70~0.78s 第一帧真画面`。全盘 `/proc/*/fd` 扫描只要 ~10 ms，所以空洞不在检测上，而是"轮询间隔 + libcamera 起流"；隐私 LED 亮起（= 传感器上电、`acquire()` 走完）到首帧只差 0.13 s。`--poll` 从 0.5 s 降到 0.2 s 实测把空洞从 0.99~1.13 s 压到 0.70~0.78 s，剩下约 0.6 s 是 libcamera/传感器上电，Python 侧削不掉。
+
+试过但不可行的"空闲期间持续输出黑场"：① 另起 `videotestsrc ! v4l2sink` 当第二个写端 → `Internal data stream error`（设备已有写端）；② 主管线里加 `input-selector` 切黑场/相机分支 → 未激活分支的 pad 不协商，`set_state(PLAYING)` 卡在 async 出不来（`active-pad` 属性本身可用，问题在 preroll）。所以退成"释放时一次性涂黑缓冲池"。
 
 **开机后相机完全不可用、`/dev/media0` 不存在、服务日志反复"建管线失败"**：IPU6 向 CSE 申请固件所有权的偶发时序失败（`dmesg` 里 `CSE authenticate_run failed` → `FW authentication failed (-5)`，驱动返回 `-EIO` 而非 `-EPROBE_DEFER` 就永久放弃）。不用重启：
 

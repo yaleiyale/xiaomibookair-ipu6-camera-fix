@@ -86,10 +86,12 @@ print("  亮度 首帧 %.1f -> 末段 %.1f；曝光 %s；增益 %s"
       % (means[0], means[-max(1, len(means) // 3):].mean(),
          " ".join(str(r[3]) for r in rows[::max(1, len(rows) // 12)]),
          " ".join(str(r[4]) for r in rows[::max(1, len(rows) // 12)])))
-print("  帧   t(s)   亮度    曝光   增益  vblank   Δ亮度")
+print("  帧   t(s)   间隔   亮度    曝光   增益  vblank   hash     Δ亮度")
+prev_t = 0.0
 prev = None
-for k, t, m, exp, gain, vb, _ in rows:
+for k, t, m, exp, gain, vb, h in rows:
     d = "" if prev is None else "%+.1f" % (m - prev)
     flag = "  <<<" if prev is not None and abs(m - prev) >= 6 else ""
-    print("%4d %5.2f %6.1f %6s %6s %6s %6s%s" % (k, t, m, exp, gain, vb, d, flag))
-    prev = m
+    print("%4d %5.2f %6.2f %6.1f %6s %6s %6s  %s %6s%s"
+          % (k, t, t - prev_t, m, exp, gain, vb, h, d, flag))
+    prev_t, prev = t, m

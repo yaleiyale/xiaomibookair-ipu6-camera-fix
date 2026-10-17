@@ -16,7 +16,10 @@
 """
 
 import argparse
+import fcntl
+import mmap
 import os
+import struct
 import subprocess
 import sys
 import time
@@ -108,6 +111,17 @@ def control_args():
 GAIN_CODE_PER_UNIT = 60.0        # 换算见 libcamera/0001-...-hi847-camera-sensor-helper.patch
 V4L2_CID_ANALOGUE_GAIN = 0x009E0903
 VIDIOC_G_CTRL = 0xC008561B
+# 下面这些 ioctl 编号与结构体偏移和 tools/v4l2mm.py 一致（取自 <linux/videodev2.h>）
+V4L2_BUF_TYPE_VIDEO_CAPTURE = 1
+V4L2_MEMORY_MMAP = 1
+V4L2_PIX_FMT_YUYV = struct.unpack("<I", b"YUYV")[0]
+VIDIOC_S_FMT = 0xC0D05605
+VIDIOC_REQBUFS = 0xC0145608
+VIDIOC_QUERYBUF = 0xC0585609
+FMT_SIZE = 208
+BUF_SIZE = 88
+PIX_W, PIX_FIELD = 8, 20
+BUF_INDEX, BUF_MEMORY, BUF_M, BUF_LENGTH = 0, 60, 64, 72
 STATE_FILE = "/var/lib/hi847-webcam/gain"
 TRACK_STEP = 4                   # 中位数变化超过这个码数才更新记忆
 TRACK_INTERVAL = 5.0             # 落盘节流（秒）
@@ -165,6 +179,52 @@ def sensor_gain_code():
     return None
 
 
+def blank_loopback(path, width, height):
+    """把 loopback 的缓冲池涂成黑场。
+
+    释放相机后 v4l2sink 仍占着写端（第 5.2 步选 exclusive_caps=0 的代价），内核
+    缓冲里留着上一轮最后一帧，新读端第一个 dqbuf 就是它——实测那帧亮度 154/255，
+    正是上次会话收敛后的画面，"年龄"等于距上次用相机的时间。
+    必须在服务自己的进程里做：consumer_present() 会跳过本进程，换成外部 helper
+    反而会被当成消费者、把相机重新点亮。
+    """
+    black_row = bytes([16, 128, 16, 128]) * (width // 2)      # YUYV：Y=16、U=V=128
+    data = (black_row * height)[:width * height * 2]
+    try:
+        fd = os.open(path, os.O_RDWR)
+    except OSError as e:
+        log("刷黑失败：打不开 %s（%s）" % (path, e))
+        return
+    try:
+        fmt = bytearray(FMT_SIZE)
+        struct.pack_into("<I", fmt, 0, V4L2_BUF_TYPE_VIDEO_CAPTURE)
+        struct.pack_into("<III", fmt, PIX_W, width, height, V4L2_PIX_FMT_YUYV)
+        struct.pack_into("<I", fmt, PIX_FIELD, 1)             # V4L2_FIELD_ANY
+        fcntl.ioctl(fd, VIDIOC_S_FMT, fmt, True)
+        rb = bytearray(20)
+        struct.pack_into("<III", rb, 0, 4, V4L2_BUF_TYPE_VIDEO_CAPTURE, V4L2_MEMORY_MMAP)
+        fcntl.ioctl(fd, VIDIOC_REQBUFS, rb, True)
+        nbuf = struct.unpack_from("<I", rb, 0)[0]
+        for i in range(nbuf):
+            q = bytearray(BUF_SIZE)
+            struct.pack_into("<IIII", q, BUF_INDEX, i, V4L2_BUF_TYPE_VIDEO_CAPTURE, 0, 0)
+            struct.pack_into("<I", q, BUF_MEMORY, V4L2_MEMORY_MMAP)
+            fcntl.ioctl(fd, VIDIOC_QUERYBUF, q, True)
+            off = struct.unpack_from("<I", q, BUF_M)[0]
+            length = struct.unpack_from("<I", q, BUF_LENGTH)[0]
+            m = mmap.mmap(fd, length, mmap.MAP_SHARED,
+                          mmap.PROT_READ | mmap.PROT_WRITE, offset=off)
+            try:
+                m[:] = data[:length]
+            finally:
+                m.close()
+        log("loopback 缓冲已刷黑（%d 个缓冲）" % nbuf)
+    except OSError as e:
+        log("刷黑未完成：%s" % e)
+    finally:
+        os.close(fd)
+
+
 def consumer_present(path):
     """有没有别的进程打开了这个视频节点。"""
     try:
@@ -198,9 +258,11 @@ def log(msg):
 class Feeder:
     """一条常驻管线，靠切 libcamerasrc 的状态来开关传感器。"""
 
-    def __init__(self, dev, width, height, warm_seconds=2.0):
+    def __init__(self, dev, width, height, warm_seconds=2.0, blank=True):
         self.dev = dev
+        self.w, self.h = width, height
         self.warm_seconds = warm_seconds
+        self.blank = blank
         args = control_args()
         args.update(dev=dev, w=width, h=height)
         self.desc = PIPELINE.format(**args)
@@ -239,6 +301,8 @@ class Feeder:
         self.cam.get_state(10 * Gst.SECOND)
         self.acquired = False
         self.warm_until = 0.0
+        if self.blank:
+            blank_loopback(self.dev, self.w, self.h)
         log("已释放相机（传感器断电，LED 灭），loopback 保持可见，记住增益码 %s"
             % self.last_code)
 
@@ -326,7 +390,10 @@ def main():
                     help="没有消费者多久后释放相机（秒）")
     ap.add_argument("--warm-seconds", type=float, default=2.0,
                     help="重新接管后用上次增益手动起帧的时长（秒，0 表示关闭预热）")
-    ap.add_argument("--poll", type=float, default=0.5)
+    ap.add_argument("--blank", action=argparse.BooleanOptionalAction, default=True,
+                    help="释放后把 loopback 缓冲涂黑，别把上一轮的旧画面交给新消费者")
+    ap.add_argument("--poll", type=float, default=0.2,
+                    help="轮询消费者的间隔（秒；root 下全盘 /proc/*/fd 扫描实测约 10ms）")
     args = ap.parse_args()
 
     if not os.path.exists(args.loopback):
@@ -335,7 +402,7 @@ def main():
     w, h = (int(v) for v in args.size.lower().split("x"))
 
     Gst.init(None)
-    feeder = Feeder(args.loopback, w, h, args.warm_seconds)
+    feeder = Feeder(args.loopback, w, h, args.warm_seconds, args.blank)
     while True:
         try:
             feeder.build()
