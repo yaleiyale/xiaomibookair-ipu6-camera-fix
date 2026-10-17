@@ -19,6 +19,7 @@ ACPI 头布局（所有 revision 相同）：
 长度保持不变，其余字段按规则修正：校验和写入偏移 9，OEM Revision +1。
 """
 
+import os
 import sys
 
 BIOS_SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "dsdt.dat")

@@ -2,3 +2,17 @@ __pycache__/
 build/
 tools/__pycache__/
 *.pyc
+
+# 第 2 步 make -C kernel 的编译产物
+kernel/*.o
+kernel/*.o.d
+kernel/*.ko
+kernel/*.mod
+kernel/*.mod.c
+kernel/.*.cmd
+kernel/.module-common.o
+kernel/Module.symvers
+kernel/modules.order
+
+# 第 3.1 步 acpidump 落地的本机 BIOS 表（454 KB，不入库）
+acpi/*.dat

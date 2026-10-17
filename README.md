@@ -4,7 +4,7 @@
 
 结果：一个名为 `Hi847 Webcam` 的普通 V4L2 摄像头，1280x720 YUYV、20 fps，画面由 libcamera 的 software ISP 处理。
 
-本文所有路径都相对于本目录（当前为 `/home/carl/projects/camera`）。全部步骤可用 `sudo sh install.sh` 一次执行，也可按下面的编号单步执行。
+本文所有路径都相对于本目录（当前为 `/home/carl/projects/xiaomibookair-ipu6-camera-fix`）。全部步骤可用 `sudo sh install.sh` 一次执行，也可按下面的编号单步执行。目录改名或换机器后要重跑第 5 步——`/etc/systemd/system/hi847-*.service` 里的 ExecStart 是渲染进去的绝对路径。
 
 ---
 
@@ -93,7 +93,7 @@ BIOS 用 NVAR 变量 `SCSS` 门控 `INT3471/INT3472/INT3474` 的 `_STA`，不覆
 
 ```sh
 # 3.1 导出本机 BIOS 的 DSDT
-mkdir -p acpi && (cd acpi && acpidump -b -n DSDT -t dsdt)     # 生成 acpi/dsdt.dat
+mkdir -p acpi && (cd acpi && acpidump -b -n DSDT)     # 生成 acpi/dsdt.dat（acpica 6.7 无 -t 选项，-b 直接按表名落地）
 
 # 3.2 生成覆盖表（改 3 处 If((SCSS==One)) 门控 + 重算校验和 + 抬高 OEM Revision）
 sudo python3 acpi/make-dsdt-override.py                       # 写到 /etc/acpi/dsdt-override/dsdt.aml
@@ -113,7 +113,7 @@ sudo dmesg | grep -i "Table Upgrade"      # 必须是 override，出现 install 
 sudo dmesg | grep -iE "INT3471|INT3472|ipu_bridge"
 ```
 
-> 每次重新生成 initrd（内核升级、`update-initramfs`、DKMS 变更）后，3.3 的注入都要重跑一遍。
+> 每次重新生成 initrd（内核升级、`update-initramfs`、DKMS 变更）后，3.3 的注入都要重跑一遍。内核升级后的整套恢复清单见第 8 步。
 
 ---
 
@@ -227,6 +227,24 @@ sudo systemctl restart hi847-libcamera-webcam.service
 ---
 
 ## 8. 故障恢复
+
+**apt 升级换了内核（`uname -r` 变了）之后整套失效**。一次内核升级会同时冲掉三样东西：
+
+- `/lib/modules/<新内核>/updates/` 整个不存在——第 2 步的 `hi847.ko`/`ipu-bridge.ko` 没装，DKMS 的 `v4l2loopback`/`ipu6-drivers` 也没重建（`/etc/kernel/postinst.d/dkms` 跑的那一刻 `linux-headers-<新内核>` 还没装上，无处可编）。`dkms status` 只列出旧内核、`modinfo hi847` 报 Module not found 就是这个状态。
+- 新内核的 initrd 由 `update-initramfs` 重新生成，里面没有覆盖表：`lsinitramfs /boot/initrd.img-$(uname -r) | grep dsdt.aml` 输出为空即可确认（第 3 步末尾的警告）。
+- 第 5.4 步渲染进单元文件的绝对路径失效（目录改过名的话），表现为服务一直 `activating (auto-restart)`、`status=2`。
+
+恢复按编号重跑即可，第 4 步的 libcamera 装在 `/usr/local` 与内核无关、不用重来：
+
+```sh
+sudo sh install.sh 1        # 补 linux-headers-$(uname -r)，否则第 2 步和 DKMS 都编不了
+sudo sh install.sh 2        # 含 dkms autoinstall -k $(uname -r)
+sudo sh install.sh 3        # 重新生成 initrd 并注入覆盖表
+sudo sh install.sh 5        # 重渲染 systemd 单元
+sudo reboot
+```
+
+**必须重启**，本节后面"运行中重加载传感器模块"那套热加载只能换模块、救不了 initrd；而且不重启时 PipeWire 的摄像头节点还挂在失效的 device 实例上，`sh tools/pipewire-e2e.sh` 会一个像素都拿不到（实测：热加载后 e2e 失败，重启后同一条命令取到 1280x720 帧、LED 随取流亮起）。重启后 `sudo dmesg | grep "Table Upgrade"` 必须是 `override [DSDT-XMCC  -XMCC2115]`；`hi847` 那行前面几条 `failed to get HW configuration: -517` 是设计好的 `-EPROBE_DEFER` 在等 ipu-bridge，不是错误。
 
 **开机后相机完全不可用、`/dev/media0` 不存在、服务日志反复"建管线失败"**：IPU6 向 CSE 申请固件所有权的偶发时序失败（`dmesg` 里 `CSE authenticate_run failed` → `FW authentication failed (-5)`，驱动返回 `-EIO` 而非 `-EPROBE_DEFER` 就永久放弃）。不用重启：
 

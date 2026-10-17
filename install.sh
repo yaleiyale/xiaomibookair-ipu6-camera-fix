@@ -30,12 +30,24 @@ fi
 
 # ---------------------------------------------------------- 2 两个内核模块
 if run 2; then
-	echo "== 2/6 内核模块（hi847 + ipu-bridge）=="
+	echo "== 2/6 内核模块（hi847 + ipu-bridge + DKMS 模块）=="
+	[ -e "/lib/modules/$KREL/build" ] || { echo "缺 linux-headers-$KREL，先跑：sudo sh install.sh 1"; exit 1; }
+	# v4l2loopback / ipu6-drivers 是 DKMS 模块：内核升级时 /etc/kernel/postinst.d/dkms
+	# 跑的那一刻 linux-headers-<新内核> 还没装上，所以不会为新内核重建，这里手动补一次。
+	dkms autoinstall -k "$KREL" || echo "dkms autoinstall 未成功，用 dkms status 核对"
 	make -C "$PREFIX/kernel" KDIR="/lib/modules/$KREL/build"
 	mkdir -p "/lib/modules/$KREL/updates/local-hi847"
 	cp "$PREFIX/kernel/hi847.ko" "$PREFIX/kernel/ipu-bridge.ko" \
 	   "/lib/modules/$KREL/updates/local-hi847/"
 	depmod -a
+	# 6.12.113 起 Debian 内核自带 in-tree ipu-bridge.ko.xz，必须确认解析到的是补丁版
+	for m in hi847 ipu_bridge; do
+		p=$(modinfo -n "$m" || true)
+		case "$p" in
+			*"/updates/local-hi847/") echo "  $m -> $p";;
+			*) echo "  $m 解析到 ${p:-未找到}，没有压过内核自带模块"; exit 1;;
+		esac
+	done
 	echo "已安装到 /lib/modules/$KREL/updates/local-hi847/（运行中重加载见 README 第 8 步）"
 fi
 
@@ -44,7 +56,7 @@ if run 3; then
 	echo "== 3/6 DSDT 覆盖 =="
 	mkdir -p "$PREFIX/acpi"
 	if [ ! -f "$PREFIX/acpi/dsdt.dat" ]; then
-		(cd "$PREFIX/acpi" && acpidump -b -n DSDT -t dsdt)
+		(cd "$PREFIX/acpi" && acpidump -b -n DSDT)	# 产出 acpi/dsdt.dat（此版本 acpidump 没有 -t 选项）
 	fi
 	python3 "$PREFIX/acpi/make-dsdt-override.py"
 	if lsinitramfs "/boot/initrd.img-$KREL" | grep -q "kernel/firmware/acpi/dsdt.aml"; then
